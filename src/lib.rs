@@ -1,3 +1,4 @@
+mod budget;
 mod connection;
 mod frame;
 mod handshake;
@@ -17,8 +18,13 @@ pub struct Config {
     pub max_connections: usize,
     /// Clients are dropped after this long without a message.
     pub silence_limit: Duration,
+    /// Clients are dropped when a message takes longer than this to arrive.
+    pub message_time: Duration,
     /// How long messages wait for a peer that isn't here.
     pub queue_time: Duration,
+    /// Bytes that all clients together may hold in incomplete messages and
+    /// unsent data. Clients that need more are dropped.
+    pub max_buffered: usize,
 }
 
 impl Default for Config {
@@ -27,7 +33,9 @@ impl Default for Config {
             key: "peerjs".into(),
             max_connections: 100_000,
             silence_limit: Duration::from_secs(90),
+            message_time: Duration::from_secs(10),
             queue_time: Duration::from_secs(5),
+            max_buffered: 16 * 1024 * 1024,
         }
     }
 }

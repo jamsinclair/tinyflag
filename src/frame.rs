@@ -1,5 +1,7 @@
 //! WebSocket framing (RFC 6455), without a buffer per connection.
 
+use std::time::Instant;
+
 pub const MAX_MESSAGE: usize = 64 * 1024;
 
 pub const TEXT: u8 = 1;
@@ -11,6 +13,8 @@ pub enum Event<'a> {
     Message(&'a [u8]),
     Ping(&'a [u8]),
     Close,
+    /// A message is over the limit. No messages are reported after this.
+    TooBig,
 }
 
 #[derive(Debug, PartialEq)]
@@ -21,6 +25,10 @@ pub struct ProtocolError;
 pub struct Decoder {
     incomplete_frame: Vec<u8>,
     fragments: Option<Vec<u8>>,
+    /// What is still to come of a frame that is too big.
+    to_skip: u64,
+    was_too_big: bool,
+    waiting_since: Option<Instant>,
 }
 
 struct Header {
@@ -28,7 +36,7 @@ struct Header {
     opcode: u8,
     mask: [u8; 4],
     size: usize,
-    body_len: usize,
+    body_len: u64,
 }
 
 fn read_header(bytes: &[u8]) -> Result<Option<Header>, ProtocolError> {
@@ -64,10 +72,6 @@ fn read_header(bytes: &[u8]) -> Result<Option<Header>, ProtocolError> {
             .iter()
             .fold(0, |len, &byte| len << 8 | u64::from(byte)),
     };
-    if body_len > MAX_MESSAGE as u64 {
-        return Err(ProtocolError);
-    }
-
     Ok(Some(Header {
         is_final,
         opcode,
@@ -78,11 +82,21 @@ fn read_header(bytes: &[u8]) -> Result<Option<Header>, ProtocolError> {
             bytes[size - 1],
         ],
         size,
-        body_len: body_len as usize,
+        body_len,
     }))
 }
 
 impl Decoder {
+    /// Bytes of memory owned.
+    pub fn held(&self) -> usize {
+        self.incomplete_frame.capacity() + self.fragments.as_ref().map_or(0, Vec::capacity)
+    }
+
+    /// When the message that is still incomplete began to arrive.
+    pub fn waiting_since(&self) -> Option<Instant> {
+        self.waiting_since
+    }
+
     /// Reports each complete message. `chunk` is scratch space: it is unmasked
     /// in place, and whatever must be kept is copied out.
     pub fn feed(
@@ -90,15 +104,30 @@ impl Decoder {
         chunk: &mut [u8],
         mut on_event: impl FnMut(Event),
     ) -> Result<(), ProtocolError> {
+        self.feed_bytes(chunk, &mut on_event)?;
+
+        if self.incomplete_frame.is_empty() && self.fragments.is_none() {
+            self.waiting_since = None;
+        } else {
+            self.waiting_since.get_or_insert_with(Instant::now);
+        }
+        Ok(())
+    }
+
+    fn feed_bytes(
+        &mut self,
+        chunk: &mut [u8],
+        on_event: &mut impl FnMut(Event),
+    ) -> Result<(), ProtocolError> {
         if self.incomplete_frame.is_empty() {
-            let used = self.decode(chunk, &mut on_event)?;
+            let used = self.decode(chunk, on_event)?;
             self.incomplete_frame = chunk[used..].to_vec();
             return Ok(());
         }
 
         let mut bytes = std::mem::take(&mut self.incomplete_frame);
         bytes.extend_from_slice(chunk);
-        let used = self.decode(&mut bytes, &mut on_event)?;
+        let used = self.decode(&mut bytes, on_event)?;
 
         if used < bytes.len() {
             bytes.drain(..used);
@@ -114,9 +143,24 @@ impl Decoder {
     ) -> Result<usize, ProtocolError> {
         let mut used = 0;
 
-        while let Some(header) = read_header(&bytes[used..])? {
+        loop {
+            let skipped = self.to_skip.min((bytes.len() - used) as u64);
+            self.to_skip -= skipped;
+            used += skipped as usize;
+
+            let Some(header) = read_header(&bytes[used..])? else {
+                break;
+            };
             let start = used + header.size;
-            let end = start + header.body_len;
+
+            if header.body_len > MAX_MESSAGE as u64 {
+                self.to_skip = header.body_len;
+                used = start;
+                self.refuse(on_event);
+                continue;
+            }
+
+            let end = start + header.body_len as usize;
             let Some(body) = bytes.get_mut(start..end) else {
                 break;
             };
@@ -125,10 +169,22 @@ impl Decoder {
                 *byte ^= mask;
             }
             self.handle(&header, body, on_event)?;
+            if self.fragments.is_none() {
+                // Whatever follows is a new message, with its own time.
+                self.waiting_since = None;
+            }
             used = end;
         }
 
         Ok(used)
+    }
+
+    fn refuse(&mut self, on_event: &mut impl FnMut(Event)) {
+        self.fragments = None;
+        if !self.was_too_big {
+            self.was_too_big = true;
+            on_event(Event::TooBig);
+        }
     }
 
     fn handle(
@@ -141,9 +197,11 @@ impl Decoder {
             (CLOSE, _) => on_event(Event::Close),
             (9, _) => on_event(Event::Ping(body)),
             (PONG, _) => {}
+            _ if self.was_too_big => {}
             (0, Some(fragments)) => {
                 if fragments.len() + body.len() > MAX_MESSAGE {
-                    return Err(ProtocolError);
+                    self.refuse(on_event);
+                    return Ok(());
                 }
                 fragments.extend_from_slice(body);
 
@@ -206,6 +264,7 @@ mod tests {
                     Event::Message(body) => body.to_vec(),
                     Event::Ping(body) => [b"ping:", body].concat(),
                     Event::Close => b"close".to_vec(),
+                    Event::TooBig => b"too big".to_vec(),
                 })
             })?;
         }
@@ -255,12 +314,22 @@ mod tests {
             MAX_MESSAGE
         );
 
-        assert!(is_refused(&masked(0x81, &vec![b'x'; MAX_MESSAGE + 1])));
-        let fragmented = [masked(0x01, &vec![b'x'; MAX_MESSAGE]), masked(0x80, b"x")].concat();
-        assert!(is_refused(&fragmented));
-        assert!(is_refused(&[
-            0x81, 0xff, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0
-        ]));
+        let too_big = masked(0x81, &vec![b'x'; MAX_MESSAGE + 1]);
+        let too_big_together = [masked(0x01, &largest[..MAX_MESSAGE]), masked(0x80, b"x")].concat();
+        let too_big_first = [masked(0x01, &largest), masked(0x80, b"x")].concat();
+        for message in [too_big, too_big_together, too_big_first] {
+            let bytes = [message, masked(0x88, &[3, 241])].concat();
+            for size in [1000, bytes.len()] {
+                let (seen, decoder) = feed_in_chunks(&bytes, size).unwrap();
+                assert_eq!(seen, [&b"too big"[..], b"close"]);
+                assert_eq!(decoder.held(), 0);
+            }
+        }
+
+        let endless = [
+            0x81, 0xff, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0,
+        ];
+        assert_eq!(feed_in_chunks(&endless, 14).unwrap().0, [b"too big"]);
     }
 
     #[test]

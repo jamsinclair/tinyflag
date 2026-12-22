@@ -6,7 +6,7 @@ use std::{
     time::Duration,
 };
 use tinysignaller::{Config, serve};
-use tungstenite::{Message, WebSocket, client};
+use tungstenite::{Message, WebSocket, client, protocol::frame::coding::CloseCode};
 
 type Socket = WebSocket<TcpStream>;
 
@@ -258,5 +258,190 @@ fn answers_plain_http() {
             reply.starts_with(&format!("HTTP/1.1 {status}")),
             "{path}: {reply}"
         );
+    }
+}
+
+/// A text frame whose mask changes nothing.
+fn raw_frame(text: &str) -> Vec<u8> {
+    let len = u16::try_from(text.len()).unwrap().to_be_bytes();
+    [&[0x81, 0xfe, len[0], len[1], 0, 0, 0, 0], text.as_bytes()].concat()
+}
+
+#[test]
+fn a_flooding_client_does_not_starve_others() {
+    let server = start(quick());
+    let mut a = join(server, "a");
+    let mut flood = join(server, "flood").get_ref().try_clone().unwrap();
+    let handle = flood.try_clone().unwrap();
+    let flooding = thread::spawn(move || {
+        let empty_messages = [0x81, 0x80, 0, 0, 0, 0].repeat(20_000);
+        while flood.write_all(&empty_messages).is_ok() {}
+    });
+    thread::sleep(Duration::from_millis(300));
+
+    let replies: Vec<_> = (0..5)
+        .map(|_| {
+            send(&mut a, r#"{"type":"CANDIDATE","dst":"a"}"#);
+            a.read()
+        })
+        .take_while(Result::is_ok)
+        .collect();
+    let was_flooding = !flooding.is_finished();
+    handle.shutdown(std::net::Shutdown::Both).unwrap();
+    flooding.join().unwrap();
+
+    assert!(was_flooding);
+    assert_eq!(replies.len(), 5);
+}
+
+#[test]
+fn stalled_messages_share_one_limit() {
+    const LIMIT: usize = 150_000;
+    let server = start(Config {
+        max_buffered: LIMIT,
+        ..Config::default()
+    });
+    let mut a = join(server, "a");
+    let filler = "x".repeat(60_000);
+    let message = |id: &str| {
+        raw_frame(&format!(
+            r#"{{"type":"CANDIDATE","dst":"{id}","payload":"{filler}"}}"#
+        ))
+    };
+
+    let stalled: Vec<_> = (0..5)
+        .map(|i| {
+            let socket = join(server, &format!("stalled{i}"));
+            let mut stream = socket.get_ref();
+            let _ = stream.write_all(&message("a")[..60_000]);
+            socket
+        })
+        .collect();
+    thread::sleep(Duration::from_millis(200));
+
+    let kept = stalled
+        .iter()
+        .filter(|socket| {
+            let stream = socket.get_ref();
+            stream.set_nonblocking(true).unwrap();
+            matches!(stream.peek(&mut [0; 1]), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock)
+        })
+        .count();
+    assert!((1..=LIMIT / 60_000).contains(&kept), "kept {kept}");
+
+    // Clients that hold nothing are unaffected.
+    send(&mut a, r#"{"type":"CANDIDATE","dst":"a"}"#);
+    assert!(receive(&mut a).contains("CANDIDATE"));
+
+    // Memory comes back when they leave.
+    drop(stalled);
+    thread::sleep(Duration::from_millis(100));
+    let mut b = join(server, "b");
+    let (start, end) = (&message("b")[..30_000], &message("b")[30_000..]);
+    b.get_ref().write_all(start).unwrap();
+    thread::sleep(Duration::from_millis(50));
+    b.get_ref().write_all(end).unwrap();
+    assert!(receive(&mut b).contains(&filler));
+}
+
+#[test]
+fn a_long_queue_does_not_disconnect_who_joins() {
+    let server = start(Config::default());
+    let mut a = join(server, "a");
+    let filler = "x".repeat(60_000);
+    for _ in 0..40 {
+        send(
+            &mut a,
+            &format!(r#"{{"type":"OFFER","dst":"late","payload":"{filler}"}}"#),
+        );
+    }
+    send(&mut a, r#"{"type":"CANDIDATE","dst":"a"}"#);
+    let mut expired = 0;
+    while receive(&mut a).contains("EXPIRE") {
+        expired += 1;
+    }
+
+    let mut late = join(server, "late");
+    // Lets a disconnect happen before anything is read.
+    thread::sleep(Duration::from_millis(100));
+    send(&mut late, r#"{"type":"CANDIDATE","dst":"late"}"#);
+    let mut delivered = 0;
+    while receive(&mut late).contains("OFFER") {
+        delivered += 1;
+    }
+    assert!(delivered > 0);
+    assert_eq!(delivered + expired, 40);
+}
+
+#[test]
+fn says_when_a_message_is_too_big() {
+    let server = start(quick());
+    let mut a = join(server, "a");
+    send(&mut a, &"x".repeat(1_000_000));
+    let Ok(Message::Close(Some(close))) = a.read() else {
+        panic!("expected a close code");
+    };
+    assert_eq!(close.code, CloseCode::Size);
+
+    // Reading again answers the close, after which the server hangs up.
+    assert!(matches!(
+        a.read(),
+        Err(tungstenite::Error::ConnectionClosed)
+    ));
+    join(server, "a");
+}
+
+#[test]
+fn drops_clients_stuck_partway_through_a_message() {
+    let server = start(Config {
+        message_time: Duration::from_millis(500),
+        ..Config::default()
+    });
+    let mut idle = join(server, "idle");
+    let mut busy = join(server, "busy");
+    let mut trickling = join(server, "trickling");
+    let mut fragmenting = join(server, "fragmenting");
+
+    let message = raw_frame(&format!(
+        r#"{{"type":"CANDIDATE","dst":"busy","payload":"{}"}}"#,
+        "x".repeat(200)
+    ));
+    let (start, end) = message.split_at(100);
+    busy.get_ref().write_all(start).unwrap();
+    trickling.get_ref().write_all(start).unwrap();
+    let first_fragment = [0x01, 0x81, 0, 0, 0, 0, b'x'];
+    fragmenting.get_ref().write_all(&first_fragment).unwrap();
+
+    for _ in 0..15 {
+        thread::sleep(Duration::from_millis(100));
+        // Always partway through a message, but never the same one for long.
+        busy.get_ref().write_all(&[end, start].concat()).unwrap();
+        // Neither a few more bytes nor pings buy more time.
+        let _ = trickling.get_ref().write_all(b"x");
+        let _ = fragmenting.get_ref().write_all(&[0x89, 0x80, 0, 0, 0, 0]);
+    }
+
+    for _ in 0..15 {
+        assert!(receive(&mut busy).contains("CANDIDATE"));
+    }
+    assert!(is_dropped(&mut trickling));
+    assert!(is_dropped(&mut fragmenting));
+    send(&mut idle, r#"{"type":"CANDIDATE","dst":"idle"}"#);
+    assert!(receive(&mut idle).contains("CANDIDATE"));
+}
+
+/// Skips any pongs. A timeout means that the client is still connected.
+fn is_dropped(socket: &mut Socket) -> bool {
+    loop {
+        match socket.read() {
+            Ok(_) => {}
+            Err(tungstenite::Error::Io(error)) => {
+                return !matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                );
+            }
+            Err(_) => return true,
+        }
     }
 }

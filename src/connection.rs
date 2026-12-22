@@ -1,4 +1,5 @@
 use crate::{
+    budget::{Budget, Share},
     frame::{self, Decoder, Event, ProtocolError},
     handshake,
     hub::Hub,
@@ -11,10 +12,18 @@ use std::{
     rc::Rc,
     time::{Duration, Instant},
 };
-use tokio::{net::TcpStream, task::spawn_local, time::timeout};
+use tokio::{
+    net::TcpStream,
+    task::{spawn_local, yield_now},
+    time::{sleep, timeout},
+};
 
 const HANDSHAKE_LIMIT: Duration = Duration::from_secs(10);
 const CLOSE_LIMIT: Duration = Duration::from_secs(5);
+
+const NORMAL: u16 = 1000;
+const TOO_BIG: u16 = 1009;
+
 /// Clients that fall further behind than this are dropped.
 const MAX_UNSENT: usize = 1024 * 1024;
 
@@ -22,20 +31,36 @@ pub struct Client {
     pub id: Box<str>,
     pub token: Box<str>,
     pub last_seen: Cell<Instant>,
+    /// Set while a message is incomplete.
+    pub waiting_since: Cell<Option<Instant>>,
     stream: TcpStream,
     unsent: RefCell<Vec<u8>>,
+    unsent_share: Share,
     is_closing: Cell<bool>,
 }
 
 impl Client {
+    fn new(request: &handshake::Request, stream: TcpStream, budget: &Rc<Budget>) -> Rc<Self> {
+        Rc::new(Self {
+            id: request.id.as_str().into(),
+            token: request.token.as_str().into(),
+            last_seen: Cell::new(Instant::now()),
+            waiting_since: Cell::default(),
+            stream,
+            unsent: RefCell::default(),
+            unsent_share: Share::new(budget),
+            is_closing: Cell::default(),
+        })
+    }
+
     pub fn send(self: &Rc<Self>, text: &str) {
         self.send_frame(frame::TEXT, text.as_bytes());
     }
 
     /// Starts the closing handshake, or answers the client's.
-    fn close(self: &Rc<Self>) {
+    fn close(self: &Rc<Self>, code: u16) {
         if !self.is_closing.replace(true) {
-            self.send_frame(frame::CLOSE, &1000_u16.to_be_bytes());
+            self.send_frame(frame::CLOSE, &code.to_be_bytes());
         }
     }
 
@@ -48,20 +73,29 @@ impl Client {
         let mut unsent = self.unsent.borrow_mut();
 
         if !unsent.is_empty() {
-            if unsent.len() + bytes.len() > MAX_UNSENT {
-                self.hang_up();
-            } else {
-                unsent.extend_from_slice(&bytes);
-            }
+            self.keep_unsent(&mut unsent, &bytes);
             return;
         }
 
         // Errors also show up when reading, which ends the connection.
         let sent = self.stream.try_write(&bytes).unwrap_or(0);
         if sent < bytes.len() {
-            unsent.extend_from_slice(&bytes[sent..]);
+            self.keep_unsent(&mut unsent, &bytes[sent..]);
             spawn_local(flush(self.clone()));
         }
+    }
+
+    fn keep_unsent(&self, unsent: &mut Vec<u8>, bytes: &[u8]) {
+        unsent.extend_from_slice(bytes);
+        if unsent.len() > MAX_UNSENT || !self.unsent_share.resize(unsent.capacity()) {
+            self.hang_up();
+            self.free_unsent(unsent);
+        }
+    }
+
+    fn free_unsent(&self, unsent: &mut Vec<u8>) {
+        *unsent = Vec::new();
+        let _ = self.unsent_share.resize(0);
     }
 }
 
@@ -70,7 +104,7 @@ async fn flush(client: Rc<Client>) {
         let mut unsent = client.unsent.borrow_mut();
         match client.stream.try_write(&unsent) {
             Ok(sent) if sent == unsent.len() => {
-                *unsent = Vec::new();
+                client.free_unsent(&mut unsent);
                 return;
             }
             Ok(sent) => drop(unsent.drain(..sent)),
@@ -88,23 +122,16 @@ pub fn accept(hub: &Rc<Hub>, stream: TcpStream) {
     let _ = stream.set_nodelay(true);
 
     spawn_local(async move {
-        let request = timeout(HANDSHAKE_LIMIT, handshake::upgrade(&stream)).await;
+        let request = timeout(HANDSHAKE_LIMIT, handshake::upgrade(&stream, &hub.budget)).await;
         let Ok(Some(request)) = request else {
             return;
         };
 
-        let client = Rc::new(Client {
-            id: request.id.into(),
-            token: request.token.into(),
-            last_seen: Cell::new(Instant::now()),
-            stream,
-            unsent: RefCell::default(),
-            is_closing: Cell::default(),
-        });
+        let client = Client::new(&request, stream, &hub.budget);
 
         if let Err(refusal) = hub.join(&client, &request.key) {
             client.send(refusal);
-            client.close();
+            client.close(NORMAL);
             // Firefox loses the refusal if we hang up before it answers.
             let _ = timeout(CLOSE_LIMIT, receive(&hub, &client, request.rest)).await;
             return;
@@ -122,24 +149,33 @@ pub fn accept(hub: &Rc<Hub>, stream: TcpStream) {
 
 async fn receive(hub: &Rc<Hub>, client: &Rc<Client>, mut early: Vec<u8>) {
     let mut decoder = Decoder::default();
-    if handle(hub, client, &mut decoder, &mut early).is_err() {
+    let share = Share::new(&hub.budget);
+    if handle(hub, client, &mut decoder, &mut early).is_err() || !share.resize(decoder.held()) {
         return;
     }
     drop(early);
 
     // Waiting needs no buffer. The shared one is only borrowed between awaits.
     while client.stream.readable().await.is_ok() {
-        let mut buffer = hub.read_buffer.borrow_mut();
-        let len = match client.stream.try_read(&mut buffer) {
-            Ok(0) => return,
-            Ok(len) => len,
-            Err(error) if error.kind() == ErrorKind::WouldBlock => continue,
-            Err(_) => return,
-        };
+        {
+            let mut buffer = hub.read_buffer.borrow_mut();
+            let len = match client.stream.try_read(&mut buffer) {
+                Ok(0) => return,
+                Ok(len) => len,
+                Err(error) if error.kind() == ErrorKind::WouldBlock => continue,
+                Err(_) => return,
+            };
 
-        if handle(hub, client, &mut decoder, &mut buffer[..len]).is_err() {
-            return;
+            if handle(hub, client, &mut decoder, &mut buffer[..len]).is_err()
+                || !share.resize(decoder.held())
+            {
+                return;
+            }
         }
+
+        // `readable` returns at once while there is more, so a busy client
+        // would otherwise keep everyone else waiting.
+        yield_now().await;
     }
 }
 
@@ -165,14 +201,71 @@ fn handle(
         }
         Event::Ping(body) => client.send_frame(frame::PONG, body),
         Event::Close => {
-            client.close();
+            client.close(NORMAL);
             has_ended = true;
         }
+        Event::TooBig if client.is_closing.get() => {}
+        Event::TooBig => {
+            hub.leave(client);
+            client.close(TOO_BIG);
+            // Hanging up now could lose the code, so let the client answer.
+            let client = client.clone();
+            spawn_local(async move {
+                sleep(CLOSE_LIMIT).await;
+                client.hang_up();
+            });
+        }
     })?;
+    client.waiting_since.set(decoder.waiting_since());
 
     if has_ended {
         Err(ProtocolError)
     } else {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::{net::TcpListener, task::LocalSet};
+
+    #[tokio::test]
+    async fn unsent_data_stays_within_the_budget() {
+        const LIMIT: usize = 100_000;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let _never_reads = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (stream, _) = listener.accept().await.unwrap();
+        stream.writable().await.unwrap();
+
+        let budget = Budget::new(LIMIT);
+        let request = handshake::Request {
+            key: String::new(),
+            id: "a".into(),
+            token: "a".into(),
+            rest: vec![],
+        };
+        let client = Client::new(&request, stream, &budget);
+
+        LocalSet::new()
+            .run_until(async {
+                let text = "x".repeat(10_000);
+                let mut most = 0;
+                // Far more than the socket's own buffers take.
+                for _ in 0..5_000 {
+                    client.send(&text);
+                    let used = budget.used();
+                    assert_eq!(used, client.unsent.borrow().capacity());
+                    if used < most {
+                        break;
+                    }
+                    most = used;
+                }
+                assert!(most > 0 && most <= LIMIT, "held {most}");
+                assert_eq!(budget.used(), 0, "dropping the client frees its data");
+            })
+            .await;
     }
 }

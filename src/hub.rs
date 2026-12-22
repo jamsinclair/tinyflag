@@ -1,5 +1,6 @@
 use crate::{
     Config,
+    budget::Budget,
     connection::Client,
     frame::MAX_MESSAGE,
     message::{self, Incoming, Outgoing},
@@ -13,6 +14,8 @@ use std::{
 use tokio::{task::spawn_local, time::sleep};
 
 const MAX_QUEUED_BYTES: usize = 16 * 1024 * 1024;
+/// Less than what a client may have unsent, as it gets all of this on joining.
+const MAX_QUEUED_BYTES_PER_PEER: usize = 256 * 1024;
 /// Sockets allowed beyond the limit, so that we can say why we refuse them.
 const SPARE_CONNECTIONS: usize = 100;
 /// Rough cost of a queued message besides its text.
@@ -26,6 +29,7 @@ struct Queued {
 pub struct Hub {
     config: Config,
     pub read_buffer: RefCell<Box<[u8]>>,
+    pub budget: Rc<Budget>,
     clients: RefCell<HashMap<Box<str>, Rc<Client>>>,
     queues: RefCell<HashMap<Box<str>, Vec<Queued>>>,
     queued_bytes: Cell<usize>,
@@ -49,6 +53,7 @@ fn cost(text: &str) -> usize {
 impl Hub {
     pub fn new(config: Config) -> Self {
         Self {
+            budget: Budget::new(config.max_buffered),
             config,
             read_buffer: RefCell::new(vec![0; MAX_MESSAGE].into()),
             clients: RefCell::default(),
@@ -134,7 +139,12 @@ impl Hub {
     }
 
     fn queue(self: &Rc<Self>, src: &str, dst: &str, text: String) {
-        if self.queued_bytes.get() + cost(&text) > MAX_QUEUED_BYTES {
+        let queued_for_dst: usize = self.queues.borrow().get(dst).map_or(0, |queue| {
+            queue.iter().map(|queued| cost(&queued.text)).sum()
+        });
+        if self.queued_bytes.get() + cost(&text) > MAX_QUEUED_BYTES
+            || queued_for_dst + cost(&text) > MAX_QUEUED_BYTES_PER_PEER
+        {
             self.expire(src, dst);
             return;
         }
@@ -188,13 +198,19 @@ impl Hub {
     }
 }
 
-/// Drops clients that went silent.
+/// Drops clients that went silent or are stuck partway through a message.
 pub async fn sweep(hub: Rc<Hub>) {
-    let limit = hub.config.silence_limit;
+    let silence_limit = hub.config.silence_limit;
+    let message_time = hub.config.message_time;
     loop {
-        sleep(limit / 9).await;
+        sleep(silence_limit.min(message_time) / 9).await;
         for client in hub.clients.borrow().values() {
-            if client.last_seen.get().elapsed() > limit {
+            let is_silent = client.last_seen.get().elapsed() > silence_limit;
+            let is_stuck = client
+                .waiting_since
+                .get()
+                .is_some_and(|since| since.elapsed() > message_time);
+            if is_silent || is_stuck {
                 client.hang_up();
             }
         }

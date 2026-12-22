@@ -1,9 +1,11 @@
+use crate::budget::{Budget, Share};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use percent_encoding::percent_decode_str;
 use sha1::{Digest, Sha1};
-use std::io::ErrorKind;
+use std::{io::ErrorKind, rc::Rc};
 use tokio::net::TcpStream;
 
+const USUAL_REQUEST: usize = 1024;
 const MAX_REQUEST: usize = 8 * 1024;
 const MAX_FIELD: usize = 256;
 
@@ -36,8 +38,10 @@ fn accept_key(key: &[u8]) -> String {
     STANDARD.encode(hash)
 }
 
-async fn read_request(stream: &TcpStream) -> Option<(Vec<u8>, usize)> {
-    let mut bytes = Vec::with_capacity(1024);
+async fn read_request(stream: &TcpStream, budget: &Rc<Budget>) -> Option<(Vec<u8>, usize)> {
+    let mut bytes = Vec::with_capacity(USUAL_REQUEST);
+    // Only unusually long requests count, so that many can join at once.
+    let share = Share::new(budget);
 
     loop {
         stream.readable().await.ok()?;
@@ -51,7 +55,7 @@ async fn read_request(stream: &TcpStream) -> Option<(Vec<u8>, usize)> {
         if let Some(end) = bytes.windows(4).position(|part| part == b"\r\n\r\n") {
             return Some((bytes, end + 4));
         }
-        if bytes.len() > MAX_REQUEST {
+        if bytes.len() > MAX_REQUEST || !share.resize(bytes.capacity() - USUAL_REQUEST) {
             return None;
         }
     }
@@ -63,8 +67,8 @@ fn reply(stream: &TcpStream, status: &str) {
 }
 
 /// Upgrades to a WebSocket. Answers anything else and returns None.
-pub async fn upgrade(stream: &TcpStream) -> Option<Request> {
-    let (bytes, end) = read_request(stream).await?;
+pub async fn upgrade(stream: &TcpStream, budget: &Rc<Budget>) -> Option<Request> {
+    let (bytes, end) = read_request(stream, budget).await?;
     let mut headers = [httparse::EMPTY_HEADER; 64];
     let mut request = httparse::Request::new(&mut headers);
     if request.parse(&bytes[..end]).is_err() {
