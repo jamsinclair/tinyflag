@@ -1,0 +1,26 @@
+[package]
+name = "tinysignaller"
+version = "0.1.0"
+edition = "2024"
+description = "A tiny signalling server for TinyPeer"
+publish = false
+
+[dependencies]
+base64 = "0.22"
+httparse = "1"
+percent-encoding = "2"
+rlimit = "0.10"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+sha1 = "0.10"
+socket2 = "0.6"
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "signal", "time"] }
+
+[dev-dependencies]
+tungstenite = "0.27"
+
+[profile.release]
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

@@ -1,0 +1,202 @@
+use crate::{
+    Config,
+    connection::Client,
+    frame::MAX_MESSAGE,
+    message::{self, Incoming, Outgoing},
+};
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashMap,
+    rc::Rc,
+    time::Instant,
+};
+use tokio::{task::spawn_local, time::sleep};
+
+const MAX_QUEUED_BYTES: usize = 16 * 1024 * 1024;
+/// Sockets allowed beyond the limit, so that we can say why we refuse them.
+const SPARE_CONNECTIONS: usize = 100;
+/// Rough cost of a queued message besides its text.
+const QUEUED_OVERHEAD: usize = 512;
+
+struct Queued {
+    number: u64,
+    text: String,
+}
+
+pub struct Hub {
+    config: Config,
+    pub read_buffer: RefCell<Box<[u8]>>,
+    clients: RefCell<HashMap<Box<str>, Rc<Client>>>,
+    queues: RefCell<HashMap<Box<str>, Vec<Queued>>>,
+    queued_bytes: Cell<usize>,
+    next_number: Cell<u64>,
+    connections: Cell<usize>,
+}
+
+/// Counts as an open socket until dropped.
+pub struct Slot(Rc<Hub>);
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        self.0.connections.update(|count| count - 1);
+    }
+}
+
+fn cost(text: &str) -> usize {
+    text.len() + QUEUED_OVERHEAD
+}
+
+impl Hub {
+    pub fn new(config: Config) -> Self {
+        Self {
+            config,
+            read_buffer: RefCell::new(vec![0; MAX_MESSAGE].into()),
+            clients: RefCell::default(),
+            queues: RefCell::default(),
+            queued_bytes: Cell::default(),
+            next_number: Cell::default(),
+            connections: Cell::default(),
+        }
+    }
+
+    pub fn take_slot(hub: &Rc<Self>) -> Option<Slot> {
+        let limit = hub.config.max_connections.saturating_add(SPARE_CONNECTIONS);
+        let has_room = hub.connections.get() < limit;
+        has_room.then(|| {
+            hub.connections.update(|count| count + 1);
+            Slot(hub.clone())
+        })
+    }
+
+    /// Fails with the message to send before closing.
+    pub fn join(&self, client: &Rc<Client>, key: &str) -> Result<(), &'static str> {
+        if key != self.config.key {
+            return Err(message::INVALID_KEY);
+        }
+
+        let previous = self.find(&client.id);
+        if let Some(previous) = previous {
+            if previous.token != client.token {
+                return Err(message::ID_TAKEN);
+            }
+            previous.hang_up();
+        } else if self.clients.borrow().len() >= self.config.max_connections {
+            return Err(message::SERVER_FULL);
+        }
+
+        self.clients
+            .borrow_mut()
+            .insert(client.id.clone(), client.clone());
+        client.send(message::OPEN);
+
+        let queue = self.queues.borrow_mut().remove(&client.id);
+        for Queued { text, .. } in queue.unwrap_or_default() {
+            self.queued_bytes.update(|bytes| bytes - cost(&text));
+            client.send(&text);
+        }
+        Ok(())
+    }
+
+    pub fn leave(&self, client: &Rc<Client>) {
+        let mut clients = self.clients.borrow_mut();
+        // The client may have reconnected already.
+        if clients
+            .get(&client.id)
+            .is_some_and(|current| Rc::ptr_eq(current, client))
+        {
+            clients.remove(&client.id);
+        }
+    }
+
+    pub fn receive(self: &Rc<Self>, client: &Rc<Client>, message: Incoming) {
+        client.last_seen.set(Instant::now());
+
+        let Some(dst) = message.dst.filter(|_| message::is_relayed(&message.kind)) else {
+            return;
+        };
+        // The sender can't choose `src`, so peers can't pose as each other.
+        let text = Outgoing {
+            kind: &message.kind,
+            src: &client.id,
+            payload: message.payload,
+        }
+        .to_json();
+
+        if let Some(receiver) = self.find(&dst) {
+            receiver.send(&text);
+        } else {
+            self.queue(&client.id, &dst, text);
+        }
+    }
+
+    fn find(&self, id: &str) -> Option<Rc<Client>> {
+        self.clients.borrow().get(id).cloned()
+    }
+
+    fn queue(self: &Rc<Self>, src: &str, dst: &str, text: String) {
+        if self.queued_bytes.get() + cost(&text) > MAX_QUEUED_BYTES {
+            self.expire(src, dst);
+            return;
+        }
+
+        let number = self.next_number.replace(self.next_number.get() + 1);
+        self.queued_bytes.update(|bytes| bytes + cost(&text));
+        self.queues
+            .borrow_mut()
+            .entry(dst.into())
+            .or_default()
+            .push(Queued { number, text });
+
+        let hub = self.clone();
+        let (src, dst) = (Box::<str>::from(src), Box::<str>::from(dst));
+        spawn_local(async move {
+            sleep(hub.config.queue_time).await;
+            if hub.unqueue(&dst, number) {
+                hub.expire(&src, &dst);
+            }
+        });
+    }
+
+    /// Returns false if the message was delivered.
+    fn unqueue(&self, dst: &str, number: u64) -> bool {
+        let mut queues = self.queues.borrow_mut();
+        let Some(queue) = queues.get_mut(dst) else {
+            return false;
+        };
+        let Some(index) = queue.iter().position(|queued| queued.number == number) else {
+            return false;
+        };
+
+        let queued = queue.remove(index);
+        self.queued_bytes.update(|bytes| bytes - cost(&queued.text));
+        if queue.is_empty() {
+            queues.remove(dst);
+        }
+        true
+    }
+
+    /// Tells the sender that `dst` never came.
+    fn expire(&self, src: &str, dst: &str) {
+        if let Some(sender) = self.find(src) {
+            let notice = Outgoing {
+                kind: "EXPIRE",
+                src: dst,
+                payload: None,
+            };
+            sender.send(&notice.to_json());
+        }
+    }
+}
+
+/// Drops clients that went silent.
+pub async fn sweep(hub: Rc<Hub>) {
+    let limit = hub.config.silence_limit;
+    loop {
+        sleep(limit / 9).await;
+        for client in hub.clients.borrow().values() {
+            if client.last_seen.get().elapsed() > limit {
+                client.hang_up();
+            }
+        }
+    }
+}
