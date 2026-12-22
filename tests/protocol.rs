@@ -1,6 +1,7 @@
 use std::{
-    io::{Read, Write},
+    io::{BufRead, BufReader, Read, Write},
     net::{SocketAddr, TcpStream},
+    process::{Child, Command, Stdio},
     sync::mpsc,
     thread,
     time::Duration,
@@ -247,6 +248,20 @@ fn hangs_up_when_too_many_wait_to_be_refused() {
 }
 
 #[test]
+fn silent_sockets_take_no_place_from_clients() {
+    let server = start(Config {
+        max_connections: 10,
+        ..Config::default()
+    });
+    // More than the 10 places and 100 spare, and the 1,000 handshakes.
+    let _silent: Vec<_> = (0..1_200)
+        .map(|_| TcpStream::connect(server).unwrap())
+        .collect();
+    thread::sleep(Duration::from_millis(100));
+    join(server, "a");
+}
+
+#[test]
 fn answers_plain_http() {
     let server = start(quick());
     for (path, status) in [("/", "200"), ("/nope", "404"), ("/peerjs?id=a", "400")] {
@@ -444,4 +459,131 @@ fn is_dropped(socket: &mut Socket) -> bool {
             Err(_) => return true,
         }
     }
+}
+
+#[test]
+fn ignores_destinations_too_long_to_have_joined() {
+    let server = start(quick());
+    let longest = "x".repeat(256);
+    let mut a = join(server, &longest);
+    send(
+        &mut a,
+        &format!(r#"{{"type":"OFFER","dst":"{longest}y","payload":1}}"#),
+    );
+    let probe = format!(r#"{{"type":"CANDIDATE","dst":"{longest}"}}"#);
+    send(&mut a, &probe);
+    assert!(receive(&mut a).contains("CANDIDATE"));
+
+    // Had the offer been queued, an EXPIRE would come before this.
+    thread::sleep(Duration::from_millis(400));
+    send(&mut a, &probe);
+    assert!(receive(&mut a).contains("CANDIDATE"));
+}
+
+/// The real server in a process of its own, so that running out of memory
+/// can't take the tests down with it.
+struct Process {
+    child: Child,
+    address: SocketAddr,
+}
+
+impl Process {
+    fn start() -> Self {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_tinysignaller"))
+            .env_clear()
+            .env("PORT", "0")
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        let port = line.trim().rsplit(':').next().unwrap().parse().unwrap();
+        let address = SocketAddr::from(([127, 0, 0, 1], port));
+        Self { child, address }
+    }
+
+    fn memory_mb(&self) -> u64 {
+        let output = Command::new("ps")
+            .args(["-o", "rss=", "-p", &self.child.id().to_string()])
+            .output()
+            .unwrap();
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .trim()
+            .parse::<u64>()
+            .expect("the server should still be running")
+            / 1024
+    }
+}
+
+impl Drop for Process {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[test]
+fn long_destinations_cost_no_memory() {
+    let server = Process::start();
+    let mut a = join(server.address, "a");
+    let filler = "x".repeat(60_000);
+    // Without a limit, each would hold about 120 KB for the queue time.
+    for i in 0..3_000 {
+        send(
+            &mut a,
+            &format!(
+                r#"{{"type":"OFFER","dst":"{}{filler}","payload":1}}"#,
+                i / 400
+            ),
+        );
+    }
+    send(&mut a, r#"{"type":"CANDIDATE","dst":"a"}"#);
+    assert!(receive(&mut a).contains("CANDIDATE"));
+    let memory = server.memory_mb();
+    assert!(memory < 32, "{memory} MB");
+}
+
+#[test]
+fn drops_clients_that_stop_reading() {
+    let server = start(Config {
+        message_time: Duration::from_millis(500),
+        ..Config::default()
+    });
+    // A small window, so that most of what we owe it stays with the server.
+    let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+    socket.set_recv_buffer_size(4096).unwrap();
+    socket.connect(&server.into()).unwrap();
+    let stream = TcpStream::from(socket);
+    stream
+        .set_read_timeout(Some(Duration::from_secs(1)))
+        .unwrap();
+    let url = format!("ws://{server}/peerjs?key=peerjs&id=a&token=a");
+    let mut stalled = client(url, stream).unwrap().0;
+    assert!(receive(&mut stalled).contains("OPEN"));
+
+    // About 900 KB of pongs: more than the kernel holds, less than 1 MB.
+    let ping = [0x89, 0xfd, 0, 0, 0, 0].iter().chain(&[0; 125]).copied();
+    let pings: Vec<u8> = ping.collect::<Vec<_>>().repeat(7_200);
+    stalled.get_ref().write_all(&pings).unwrap();
+    thread::sleep(Duration::from_millis(1_500));
+
+    // A connected client would get every pong and then time out.
+    let mut bytes = 0;
+    let has_ended = loop {
+        match stalled.get_mut().read(&mut [0; 65536]) {
+            Ok(0) => break true,
+            Ok(len) => bytes += len,
+            Err(error) => {
+                break !matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                );
+            }
+        }
+    };
+    assert!(has_ended, "still connected after reading {bytes} bytes");
+    assert!(bytes < 7_200 * 127);
 }

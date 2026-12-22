@@ -31,7 +31,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             key: "peerjs".into(),
-            max_connections: 100_000,
+            max_connections: 10_000,
             silence_limit: Duration::from_secs(90),
             message_time: Duration::from_secs(10),
             queue_time: Duration::from_secs(5),

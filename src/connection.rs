@@ -18,7 +18,7 @@ use tokio::{
     time::{sleep, timeout},
 };
 
-const HANDSHAKE_LIMIT: Duration = Duration::from_secs(10);
+const HANDSHAKE_LIMIT: Duration = Duration::from_secs(5);
 const CLOSE_LIMIT: Duration = Duration::from_secs(5);
 
 const NORMAL: u16 = 1000;
@@ -36,6 +36,9 @@ pub struct Client {
     stream: TcpStream,
     unsent: RefCell<Vec<u8>>,
     unsent_share: Share,
+    /// While data is unsent: a time no later than when the oldest of it was
+    /// queued, and how many of its bytes were queued before that time.
+    behind: Cell<Option<(Instant, usize)>>,
     is_closing: Cell<bool>,
 }
 
@@ -49,6 +52,7 @@ impl Client {
             stream,
             unsent: RefCell::default(),
             unsent_share: Share::new(budget),
+            behind: Cell::default(),
             is_closing: Cell::default(),
         })
     }
@@ -62,6 +66,12 @@ impl Client {
         if !self.is_closing.replace(true) {
             self.send_frame(frame::CLOSE, &code.to_be_bytes());
         }
+    }
+
+    /// When the oldest unsent data was queued, give or take how long the
+    /// client took to read what came before it.
+    pub fn behind_since(&self) -> Option<Instant> {
+        self.behind.get().map(|(since, _)| since)
     }
 
     pub fn hang_up(&self) {
@@ -80,6 +90,7 @@ impl Client {
         // Errors also show up when reading, which ends the connection.
         let sent = self.stream.try_write(&bytes).unwrap_or(0);
         if sent < bytes.len() {
+            self.behind.set(Some((Instant::now(), bytes.len() - sent)));
             self.keep_unsent(&mut unsent, &bytes[sent..]);
             spawn_local(flush(self.clone()));
         }
@@ -93,9 +104,22 @@ impl Client {
         }
     }
 
+    /// Once all that was queued before the mark has gone, everything still
+    /// unsent is at most as old as the mark, so a new one starts now.
+    fn sent_some(&self, sent: usize, still_unsent: usize) {
+        if let Some((since, older)) = self.behind.get() {
+            let mark = match older.checked_sub(sent) {
+                Some(older) if older > 0 => (since, older),
+                _ => (Instant::now(), still_unsent),
+            };
+            self.behind.set(Some(mark));
+        }
+    }
+
     fn free_unsent(&self, unsent: &mut Vec<u8>) {
         *unsent = Vec::new();
         let _ = self.unsent_share.resize(0);
+        self.behind.set(None);
     }
 }
 
@@ -107,7 +131,10 @@ async fn flush(client: Rc<Client>) {
                 client.free_unsent(&mut unsent);
                 return;
             }
-            Ok(sent) => drop(unsent.drain(..sent)),
+            Ok(sent) => {
+                unsent.drain(..sent);
+                client.sent_some(sent, unsent.len());
+            }
             Err(error) if error.kind() == ErrorKind::WouldBlock => {}
             Err(_) => return,
         }
@@ -115,35 +142,33 @@ async fn flush(client: Rc<Client>) {
 }
 
 pub fn accept(hub: &Rc<Hub>, stream: TcpStream) {
-    let Some(slot) = Hub::take_slot(hub) else {
+    let _ = stream.set_nodelay(true);
+    let task = spawn_local(handshake_and_join(hub.clone(), stream));
+    hub.add_handshake(task.abort_handle());
+}
+
+async fn handshake_and_join(hub: Rc<Hub>, stream: TcpStream) {
+    let request = timeout(HANDSHAKE_LIMIT, handshake::upgrade(&stream, &hub.budget)).await;
+    let (Ok(Some(request)), Some(slot)) = (request, Hub::take_slot(&hub)) else {
         return;
     };
-    let hub = hub.clone();
-    let _ = stream.set_nodelay(true);
 
+    let client = Client::new(&request, stream, &hub.budget);
+
+    if let Err(refusal) = hub.join(&client, &request.key) {
+        client.send(refusal);
+        client.close(NORMAL);
+        // Firefox loses the refusal if we hang up before it answers.
+        let _ = timeout(CLOSE_LIMIT, receive(&hub, &client, request.rest)).await;
+        return;
+    }
+
+    // A task of its own, so that the handshake's larger one is freed.
     spawn_local(async move {
-        let request = timeout(HANDSHAKE_LIMIT, handshake::upgrade(&stream, &hub.budget)).await;
-        let Ok(Some(request)) = request else {
-            return;
-        };
-
-        let client = Client::new(&request, stream, &hub.budget);
-
-        if let Err(refusal) = hub.join(&client, &request.key) {
-            client.send(refusal);
-            client.close(NORMAL);
-            // Firefox loses the refusal if we hang up before it answers.
-            let _ = timeout(CLOSE_LIMIT, receive(&hub, &client, request.rest)).await;
-            return;
-        }
-
-        // A task of its own, so that the handshake's larger one is freed.
-        spawn_local(async move {
-            let _slot = slot;
-            receive(&hub, &client, request.rest).await;
-            hub.leave(&client);
-            client.hang_up();
-        });
+        let _slot = slot;
+        receive(&hub, &client, request.rest).await;
+        hub.leave(&client);
+        client.hang_up();
     });
 }
 

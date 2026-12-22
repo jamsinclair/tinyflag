@@ -129,9 +129,11 @@ impl Decoder {
         bytes.extend_from_slice(chunk);
         let used = self.decode(&mut bytes, on_event)?;
 
-        if used < bytes.len() {
-            bytes.drain(..used);
+        if used == 0 {
             self.incomplete_frame = bytes;
+        } else if used < bytes.len() {
+            // A fresh buffer, so that a finished frame's capacity isn't kept.
+            self.incomplete_frame = bytes[used..].to_vec();
         }
         Ok(())
     }
@@ -330,6 +332,22 @@ mod tests {
             0x81, 0xff, 255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0,
         ];
         assert_eq!(feed_in_chunks(&endless, 14).unwrap().0, [b"too big"]);
+    }
+
+    #[test]
+    fn holds_only_what_is_still_incomplete() {
+        let big = masked(0x81, &vec![b'x'; MAX_MESSAGE]);
+        let tiny = masked(0x81, b"hi");
+        let split = big.len() - 100;
+
+        // Finishing the big frame and starting a tiny one in the same read
+        // must not keep the big frame's buffer.
+        let mut decoder = Decoder::default();
+        decoder.feed(&mut big[..split].to_vec(), |_| {}).unwrap();
+        assert!(decoder.held() >= split);
+        let mut rest = [&big[split..], &tiny[..2]].concat();
+        decoder.feed(&mut rest, |_| {}).unwrap();
+        assert_eq!(decoder.held(), 2);
     }
 
     #[test]

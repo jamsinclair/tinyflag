@@ -7,19 +7,25 @@ use crate::{
 };
 use std::{
     cell::{Cell, RefCell},
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     rc::Rc,
     time::Instant,
 };
-use tokio::{task::spawn_local, time::sleep};
+use tokio::{
+    task::{AbortHandle, spawn_local},
+    time::sleep,
+};
 
 const MAX_QUEUED_BYTES: usize = 16 * 1024 * 1024;
 /// Less than what a client may have unsent, as it gets all of this on joining.
 const MAX_QUEUED_BYTES_PER_PEER: usize = 256 * 1024;
 /// Sockets allowed beyond the limit, so that we can say why we refuse them.
 const SPARE_CONNECTIONS: usize = 100;
-/// Rough cost of a queued message besides its text.
-const QUEUED_OVERHEAD: usize = 512;
+/// Sockets still in the handshake. They take no connection's place.
+const MAX_HANDSHAKES: usize = 1000;
+/// Rough cost of a queued message besides its text, including its copies
+/// of `src` and `dst`.
+const QUEUED_OVERHEAD: usize = 512 + 3 * message::MAX_ID;
 
 struct Queued {
     number: u64,
@@ -35,6 +41,7 @@ pub struct Hub {
     queued_bytes: Cell<usize>,
     next_number: Cell<u64>,
     connections: Cell<usize>,
+    handshakes: RefCell<VecDeque<AbortHandle>>,
 }
 
 /// Counts as an open socket until dropped.
@@ -61,6 +68,7 @@ impl Hub {
             queued_bytes: Cell::default(),
             next_number: Cell::default(),
             connections: Cell::default(),
+            handshakes: RefCell::default(),
         }
     }
 
@@ -71,6 +79,21 @@ impl Hub {
             hub.connections.update(|count| count + 1);
             Slot(hub.clone())
         })
+    }
+
+    /// When there are too many, ends the oldest. Honest clients take moments,
+    /// so silent sockets can't keep them out.
+    pub fn add_handshake(&self, task: AbortHandle) {
+        let mut handshakes = self.handshakes.borrow_mut();
+        if handshakes.len() >= MAX_HANDSHAKES {
+            handshakes.retain(|task| !task.is_finished());
+        }
+        if handshakes.len() >= MAX_HANDSHAKES
+            && let Some(oldest) = handshakes.pop_front()
+        {
+            oldest.abort();
+        }
+        handshakes.push_back(task);
     }
 
     /// Fails with the message to send before closing.
@@ -116,7 +139,11 @@ impl Hub {
     pub fn receive(self: &Rc<Self>, client: &Rc<Client>, message: Incoming) {
         client.last_seen.set(Instant::now());
 
-        let Some(dst) = message.dst.filter(|_| message::is_relayed(&message.kind)) else {
+        // Long IDs can't have joined, and would cost more than we count.
+        let Some(dst) = message
+            .dst
+            .filter(|dst| message::is_relayed(&message.kind) && dst.len() <= message::MAX_ID)
+        else {
             return;
         };
         // The sender can't choose `src`, so peers can't pose as each other.
@@ -198,7 +225,8 @@ impl Hub {
     }
 }
 
-/// Drops clients that went silent or are stuck partway through a message.
+/// Drops clients that went silent, are stuck partway through a message, or
+/// stopped reading what we send.
 pub async fn sweep(hub: Rc<Hub>) {
     let silence_limit = hub.config.silence_limit;
     let message_time = hub.config.message_time;
@@ -206,10 +234,10 @@ pub async fn sweep(hub: Rc<Hub>) {
         sleep(silence_limit.min(message_time) / 9).await;
         for client in hub.clients.borrow().values() {
             let is_silent = client.last_seen.get().elapsed() > silence_limit;
-            let is_stuck = client
-                .waiting_since
-                .get()
-                .is_some_and(|since| since.elapsed() > message_time);
+            let is_stuck = [client.waiting_since.get(), client.behind_since()]
+                .into_iter()
+                .flatten()
+                .any(|since| since.elapsed() > message_time);
             if is_silent || is_stuck {
                 client.hang_up();
             }

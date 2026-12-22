@@ -2,6 +2,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use std::borrow::Cow;
 
+/// Longest ID, key or token in bytes, whether joining or sending.
+pub const MAX_ID: usize = 256;
+
 pub const OPEN: &str = r#"{"type":"OPEN"}"#;
 pub const ID_TAKEN: &str = r#"{"type":"ID-TAKEN"}"#;
 pub const INVALID_KEY: &str = r#"{"type":"ERROR","payload":{"msg":"Invalid key provided"}}"#;

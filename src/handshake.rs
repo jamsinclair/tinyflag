@@ -1,4 +1,7 @@
-use crate::budget::{Budget, Share};
+use crate::{
+    budget::{Budget, Share},
+    message::MAX_ID,
+};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use percent_encoding::percent_decode_str;
 use sha1::{Digest, Sha1};
@@ -7,7 +10,6 @@ use tokio::net::TcpStream;
 
 const USUAL_REQUEST: usize = 1024;
 const MAX_REQUEST: usize = 8 * 1024;
-const MAX_FIELD: usize = 256;
 
 pub struct Request {
     pub key: String,
@@ -25,7 +27,7 @@ fn find_field(query: &str, name: &str) -> Option<String> {
         .replace('+', " ");
     let decoded = percent_decode_str(&value).decode_utf8().ok()?;
 
-    (1..=MAX_FIELD)
+    (1..=MAX_ID)
         .contains(&decoded.len())
         .then(|| decoded.into_owned())
 }
@@ -39,6 +41,8 @@ fn accept_key(key: &[u8]) -> String {
 }
 
 async fn read_request(stream: &TcpStream, budget: &Rc<Budget>) -> Option<(Vec<u8>, usize)> {
+    // Silent sockets cost no buffer.
+    stream.readable().await.ok()?;
     let mut bytes = Vec::with_capacity(USUAL_REQUEST);
     // Only unusually long requests count, so that many can join at once.
     let share = Share::new(budget);
