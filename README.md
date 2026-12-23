@@ -2,9 +2,9 @@
 
 A tiny signalling server for [TinyPeer](https://github.com/jamsinclair/tinypeer). Work in progress, including the name.
 
-It is built only for TinyPeer. PeerJS clients are not supported.
+It is optimised and built only for TinyPeer. PeerJS clients are not supported.
 
-Idle connections own no buffers. All sockets share one read buffer, and a connection only gets memory of its own while a message is incomplete.
+Idle connections own no buffers. All sockets share one read buffer, and a connection only gets memory of its own while a message is incomplete. This allows us to keep a _tiny_ memory footprint.
 
 ## Run
 
@@ -29,15 +29,60 @@ Then point TinyPeer's `server` option at `http://localhost:8469`.
 
 `GET /` answers 200, for health checks.
 
-## Behind a proxy
+## HTTPS and proxies
 
-There is no TLS, so put a proxy such as Cloudflare, Caddy or nginx in front, and let only the proxy reach the port:
+There is no TLS support, so put a proxy such as Cloudflare, Caddy or nginx in front, and let only the proxy reach the port:
 
 - On the same machine, set `HOST=127.0.0.1`.
 - With Docker, leave `HOST` alone and publish the port to the host only, as above. If the proxy is a container too, share a network with it instead of publishing.
 - Elsewhere, use a private network or a firewall.
 
-The server never looks at IP addresses, as many users can share one. If you need limits per IP, or want to allow only some `Origin`s, set them in the proxy. Keep per-IP limits generous.
+The server never looks at IP addresses.If you need limits per IP, or want to allow only some `Origin`s, set them in the proxy.
+
+## Scaling
+
+The server is single-threaded and handles all connections within one process. It does not share state with other instances, so each server runs independently. With only 1GB of memory this process can theoretically handle 250,000+ connections, though practical limits will depend on available CPU and network resources.
+
+This can be scaled simply by running multiple server instances. Put the server's name at the start of the host's ID. The joiner reads it to know which server to use. Each process is a server of its own, even on the same machine, with its own port or subdomain.
+
+You would only need some small changes to your frontend code to support multiple servers.
+
+```js
+import {createPeer} from 'tinypeer'
+
+// Fixed names. Changing a URL or removing a server breaks links to IDs on it.
+const servers = {
+  a: 'https://a.signal.example.com',
+  b: 'https://b.signal.example.com'
+}
+
+// Host: try the servers in random order, so hosts spread out.
+async function host() {
+  const names = Object.keys(servers).sort(() => Math.random() - 0.5)
+  for (const name of names) {
+    try {
+      return await createPeer({
+        id: `${name}-${crypto.randomUUID()}`,
+        server: servers[name]
+      })
+    } catch {
+      // server-full or server-unavailable: try the next one
+    }
+  }
+  throw new Error('No server available')
+}
+
+// Joiner: use the host's server.
+function join(hostId) {
+  const server = servers[hostId.split('-')[0]]
+  if (!server) throw new Error('Unknown server')
+  return createPeer({server})
+}
+```
+
+- Joiners can't move to another server, so a host's whole room ends up on one. Leave room for it.
+- If a server goes down, peers already connected stay connected. However if the hosts need to reconnect they would need to destroy their existing peer and host again on another server url.
+- A joiner needs one peer for each server it uses.
 
 ## Trust
 
@@ -48,7 +93,7 @@ Anyone who knows an ID can:
 - Fill its queue while it is away, so that others get an `EXPIRE`.
 - Get it dropped, by sending to it faster than it reads.
 
-So use random IDs, and share them only with those who should connect.
+So use random IDs, and share them only with those who should connect. The tinypeer client does this by default.
 
 ## Memory
 
