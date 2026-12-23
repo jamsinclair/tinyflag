@@ -15,14 +15,21 @@ Also see:
 
 ```sh
 cargo run --release
+
 ```
 
+Or through docker
 ```sh
-docker build -t tinyflag .
-docker run -p 127.0.0.1:8469:8469 --memory 64m --ulimit nofile=11200:11200 tinyflag
+docker run -p 127.0.0.1:8469:8469 --ulimit nofile=11200:11200 ghcr.io/jamsinclair/tinyflag:0.1
 ```
 
 Then point TinyPeer's `server` option at `http://localhost:8469`.
+
+Each connection uses a file descriptor, and Docker's default limit can be too low for 10,000 of them. `--ulimit nofile` raises it, with 1,200 spare for handshakes and the server itself. If you change `MAX_CONNECTIONS`, change it to match.
+
+Or run it from source, with `cargo run --release` or by building the image yourself with `docker build -t tinyflag .`
+
+It allows 10,000 connections by default, for which 128 MB of memory is plenty.
 
 | Variable          | Default  |                                                  |
 | ----------------- | -------- | ------------------------------------------------ |
