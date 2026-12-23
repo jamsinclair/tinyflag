@@ -6,6 +6,11 @@ It is optimised and built only for TinyPeer. PeerJS clients are not supported.
 
 Idle connections own no buffers. All sockets share one read buffer, and a connection only gets memory of its own while a message is incomplete. This allows us to keep a _tiny_ memory footprint.
 
+Also see:
+
+- [tinypeer 🍐](https://github.com/jamsinclair/tinypeer) - A tiny, modern WebRTC library for peer-to-peer data, audio and video in the browser. Compatible with PeerJS servers.
+- [tinyroom 🏠](https://github.com/jamsinclair/tinyroom) - A tiny multiplayer room library built on TinyPeer. Perfect for real-time games and collaborative apps.
+
 ## Run
 
 ```sh
@@ -29,33 +34,6 @@ Then point TinyPeer's `server` option at `http://localhost:8469`.
 | `LOG_INTERVAL`    | `60`     | Seconds between log lines. `0` turns them off    |
 
 `GET /` answers 200, for health checks.
-
-## Logs
-
-When something happened, the server prints one line a minute with the counts since the last one:
-
-```
-clients=1204 joined=88 left=71 relayed=5120 dropped-silent=6
-```
-
-`clients` is how many are connected now, and `left` includes those dropped or replaced by a reconnect. The rest only appear when they aren't zero:
-
-| Name                | Meaning                                                       |
-| ------------------- | ------------------------------------------------------------- |
-| `expired`           | Messages whose peer never came, or that didn't fit the queue  |
-| `refused-full`      | `MAX_CONNECTIONS` was reached                                 |
-| `refused-taken`     | The ID is in use with another token                           |
-| `refused-key`       | Wrong `KEY`                                                   |
-| `dropped-silent`    | No message for 90 seconds                                     |
-| `dropped-stalled`   | A message took longer than `MESSAGE_TIMEOUT` to arrive        |
-| `dropped-slow`      | Didn't read what we sent                                      |
-| `dropped-budget`    | The 16 MB for incomplete messages and unsent data ran out     |
-| `dropped-too-big`   | Sent a message over 64 KB                                     |
-| `dropped-protocol`  | Sent invalid WebSocket frames                                 |
-| `handshake-aborted` | Over 1,000 sockets were in the handshake. Likely a flood      |
-| `accept-failed`     | Most likely out of file descriptors, so raise `nofile`        |
-
-Logs never contain IDs, tokens, keys, messages or IP addresses.
 
 ## HTTPS and proxies
 
@@ -146,6 +124,33 @@ Incomplete messages and unsent data can add up to 16 MB, and so can queued messa
 - When full, new clients get an `ERROR` with the code `server-full`, which TinyPeer reports. Up to 100 sockets beyond the limit are kept for this. Past that, the server just hangs up.
 - Sockets still in the handshake: 5 seconds, and at most 1,000, which take no client's place. Past that, the oldest is dropped.
 - One CPU core, as everything runs on one thread.
+
+## Logs
+
+When something happened, the server prints one line a minute with the counts since the last one:
+
+```
+clients=1204 joined=88 left=71 relayed=5120 dropped-silent=6
+```
+
+`clients` is how many are connected now, and `left` includes those dropped or replaced by a reconnect. The rest only appear when they aren't zero:
+
+| Name                | Meaning                                                       |
+| ------------------- | ------------------------------------------------------------- |
+| `expired`           | Messages whose peer never came, or that didn't fit the queue  |
+| `refused-full`      | `MAX_CONNECTIONS` was reached                                 |
+| `refused-taken`     | The ID is in use with another token                           |
+| `refused-key`       | Wrong `KEY`                                                   |
+| `dropped-silent`    | No message for 90 seconds                                     |
+| `dropped-stalled`   | A message took longer than `MESSAGE_TIMEOUT` to arrive        |
+| `dropped-slow`      | Didn't read what we sent                                      |
+| `dropped-budget`    | The 16 MB for incomplete messages and unsent data ran out     |
+| `dropped-too-big`   | Sent a message over 64 KB                                     |
+| `dropped-protocol`  | Sent invalid WebSocket frames                                 |
+| `handshake-aborted` | Over 1,000 sockets were in the handshake. Likely a flood      |
+| `accept-failed`     | Most likely out of file descriptors, so raise `nofile`        |
+
+Logs never contain IDs, tokens, keys, messages or IP addresses.
 
 ## Test
 
