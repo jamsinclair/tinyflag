@@ -347,7 +347,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "tinysignaller"
+name = "tinyflag"
 version = "0.1.0"
 dependencies = [
  "base64",

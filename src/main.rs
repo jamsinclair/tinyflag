@@ -6,7 +6,7 @@ use std::{
     str::FromStr,
     time::Duration,
 };
-use tinysignaller::{Config, serve};
+use tinyflag::{Config, serve};
 use tokio::{
     net::TcpListener,
     signal::unix::{SignalKind, signal},
@@ -53,7 +53,7 @@ async fn main() -> std::io::Result<()> {
     // Unlike `println!`, this doesn't panic when nobody reads our output.
     let _ = writeln!(
         std::io::stdout(),
-        "tinysignaller {}, up to {max_connections} clients, listening on {}",
+        "tinyflag {}, up to {max_connections} clients, listening on {}",
         env!("CARGO_PKG_VERSION"),
         listener.local_addr()?
     );

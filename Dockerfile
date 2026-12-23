@@ -4,10 +4,10 @@ COPY Cargo.toml Cargo.lock ./
 COPY src src
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/build/target \
-    cargo build --release --locked && cp target/release/tinysignaller /tinysignaller
+    cargo build --release --locked && cp target/release/tinyflag /tinyflag
 
 FROM scratch
-COPY --from=build /tinysignaller /tinysignaller
+COPY --from=build /tinyflag /tinyflag
 USER 65534
 EXPOSE 8469
-CMD ["/tinysignaller"]
+CMD ["/tinyflag"]

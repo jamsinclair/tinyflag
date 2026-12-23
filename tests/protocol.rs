@@ -7,7 +7,7 @@ use std::{
     thread,
     time::Duration,
 };
-use tinysignaller::{Config, serve};
+use tinyflag::{Config, serve};
 use tungstenite::{Message, WebSocket, client, protocol::frame::coding::CloseCode};
 
 type Socket = WebSocket<TcpStream>;
@@ -491,7 +491,7 @@ struct Process {
 
 impl Process {
     fn start() -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_tinysignaller"))
+        let mut child = Command::new(env!("CARGO_BIN_EXE_tinyflag"))
             .env_clear()
             .env("PORT", "0")
             .env("LOG_INTERVAL", "1")

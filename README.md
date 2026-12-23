@@ -1,4 +1,4 @@
-# tinysignaller
+# tinyflag
 
 A tiny signalling server for [TinyPeer](https://github.com/jamsinclair/tinypeer). Inspired by PeerJS Server but optimised for minimal memory usage and high concurrency.
 
@@ -13,8 +13,8 @@ cargo run --release
 ```
 
 ```sh
-docker build -t tinysignaller .
-docker run -p 127.0.0.1:8469:8469 --memory 64m --ulimit nofile=11200:11200 tinysignaller
+docker build -t tinyflag .
+docker run -p 127.0.0.1:8469:8469 --memory 64m --ulimit nofile=11200:11200 tinyflag
 ```
 
 Then point TinyPeer's `server` option at `http://localhost:8469`.
