@@ -2,7 +2,6 @@ use crate::{
     Config,
     budget::Budget,
     connection::Client,
-    frame::MAX_MESSAGE,
     message::{self, Incoming, Outgoing},
 };
 use std::{
@@ -16,6 +15,9 @@ use tokio::{
     time::sleep,
 };
 
+/// Clients take turns after each read, so less is fairer when some flood us
+/// with tiny messages. But messages that don't fit use up the budget.
+const READ_SIZE: usize = 16 * 1024;
 const MAX_QUEUED_BYTES: usize = 16 * 1024 * 1024;
 /// Less than what a client may have unsent, as it gets all of this on joining.
 const MAX_QUEUED_BYTES_PER_PEER: usize = 256 * 1024;
@@ -62,7 +64,7 @@ impl Hub {
         Self {
             budget: Budget::new(config.max_buffered),
             config,
-            read_buffer: RefCell::new(vec![0; MAX_MESSAGE].into()),
+            read_buffer: RefCell::new(vec![0; READ_SIZE].into()),
             clients: RefCell::default(),
             queues: RefCell::default(),
             queued_bytes: Cell::default(),

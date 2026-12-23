@@ -14,19 +14,41 @@ cargo run --release
 
 ```sh
 docker build -t tinysignaller .
-docker run -p 9000:9000 --memory 64m --ulimit nofile=11200:11200 tinysignaller
+docker run -p 127.0.0.1:8469:8469 --memory 64m --ulimit nofile=11200:11200 tinysignaller
 ```
 
-Then point TinyPeer's `server` option at `http://localhost:9000`.
+Then point TinyPeer's `server` option at `http://localhost:8469`.
 
 | Variable          | Default  |                                                  |
 | ----------------- | -------- | ------------------------------------------------ |
-| `PORT`            | `9000`   |                                                  |
+| `HOST`            | `0.0.0.0` | IP address to listen on. `127.0.0.1` allows only this machine, and `::` adds IPv6 |
+| `PORT`            | `8469`   |                                                  |
 | `KEY`             | `peerjs` | Clients must send the same key                   |
 | `MAX_CONNECTIONS` | `10000`  | Set `nofile` at least 1,200 higher, and allow 3 MB of memory per 1,000 |
 | `MESSAGE_TIMEOUT` | `10`     | Seconds that one message may take to arrive, and that sent data may wait to be read |
 
-`GET /` answers 200, for health checks. There is no TLS, so put a proxy in front.
+`GET /` answers 200, for health checks.
+
+## Behind a proxy
+
+There is no TLS, so put a proxy such as Cloudflare, Caddy or nginx in front, and let only the proxy reach the port:
+
+- On the same machine, set `HOST=127.0.0.1`.
+- With Docker, leave `HOST` alone and publish the port to the host only, as above. If the proxy is a container too, share a network with it instead of publishing.
+- Elsewhere, use a private network or a firewall.
+
+The server never looks at IP addresses, as many users can share one. If you need limits per IP, or want to allow only some `Origin`s, set them in the proxy. Keep per-IP limits generous.
+
+## Trust
+
+Anyone who knows an ID can:
+
+- Claim it while it isn't connected, and receive what is queued for it. Offers and candidates reveal IP addresses.
+- Find out whether it is connected.
+- Fill its queue while it is away, so that others get an `EXPIRE`.
+- Get it dropped, by sending to it faster than it reads.
+
+So use random IDs, and share them only with those who should connect.
 
 ## Memory
 

@@ -1,9 +1,18 @@
-use std::{env, num::NonZeroU32, str::FromStr, time::Duration};
+use std::{
+    env,
+    net::{IpAddr, Ipv4Addr},
+    num::NonZeroU32,
+    str::FromStr,
+    time::Duration,
+};
 use tinysignaller::{Config, serve};
 use tokio::{
     net::TcpListener,
     signal::unix::{SignalKind, signal},
 };
+
+/// Not assigned to anything else. Spells TINY on a phone's keypad.
+const DEFAULT_PORT: u16 = 8469;
 
 fn setting<T: FromStr>(name: &str, default: T) -> T {
     match env::var(name) {
@@ -29,7 +38,8 @@ async fn main() -> std::io::Result<()> {
     // Each connection needs a file descriptor.
     let _ = rlimit::increase_nofile_limit(u64::MAX);
 
-    let listener = TcpListener::bind(("0.0.0.0", setting("PORT", 9000))).await?;
+    let host = setting("HOST", IpAddr::from(Ipv4Addr::UNSPECIFIED));
+    let listener = TcpListener::bind((host, setting("PORT", DEFAULT_PORT))).await?;
     println!("Listening on {}", listener.local_addr()?);
 
     // As PID 1 in a container, we would otherwise ignore `docker stop`.

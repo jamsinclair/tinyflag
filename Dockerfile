@@ -9,5 +9,5 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 FROM scratch
 COPY --from=build /tinysignaller /tinysignaller
 USER 65534
-EXPOSE 9000
+EXPOSE 8469
 CMD ["/tinysignaller"]
