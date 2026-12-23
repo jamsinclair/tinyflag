@@ -3,12 +3,14 @@ use crate::{
     budget::Budget,
     connection::Client,
     message::{self, Incoming, Outgoing},
+    stats::{Event, Stats},
 };
 use std::{
     cell::{Cell, RefCell},
     collections::{HashMap, VecDeque},
+    io::Write,
     rc::Rc,
-    time::Instant,
+    time::{Duration, Instant},
 };
 use tokio::{
     task::{AbortHandle, spawn_local},
@@ -38,6 +40,7 @@ pub struct Hub {
     config: Config,
     pub read_buffer: RefCell<Box<[u8]>>,
     pub budget: Rc<Budget>,
+    pub stats: Stats,
     clients: RefCell<HashMap<Box<str>, Rc<Client>>>,
     queues: RefCell<HashMap<Box<str>, Vec<Queued>>>,
     queued_bytes: Cell<usize>,
@@ -64,6 +67,7 @@ impl Hub {
         Self {
             budget: Budget::new(config.max_buffered),
             config,
+            stats: Stats::default(),
             read_buffer: RefCell::new(vec![0; READ_SIZE].into()),
             clients: RefCell::default(),
             queues: RefCell::default(),
@@ -94,6 +98,7 @@ impl Hub {
             && let Some(oldest) = handshakes.pop_front()
         {
             oldest.abort();
+            self.stats.count(Event::HandshakeAborted);
         }
         handshakes.push_back(task);
     }
@@ -101,27 +106,32 @@ impl Hub {
     /// Fails with the message to send before closing.
     pub fn join(&self, client: &Rc<Client>, key: &str) -> Result<(), &'static str> {
         if key != self.config.key {
+            self.stats.count(Event::RefusedKey);
             return Err(message::INVALID_KEY);
         }
 
         let previous = self.find(&client.id);
         if let Some(previous) = previous {
             if previous.token != client.token {
+                self.stats.count(Event::RefusedTaken);
                 return Err(message::ID_TAKEN);
             }
             previous.hang_up();
         } else if self.clients.borrow().len() >= self.config.max_connections {
+            self.stats.count(Event::RefusedFull);
             return Err(message::SERVER_FULL);
         }
 
         self.clients
             .borrow_mut()
             .insert(client.id.clone(), client.clone());
+        self.stats.count(Event::Joined);
         client.send(message::OPEN);
 
         let queue = self.queues.borrow_mut().remove(&client.id);
         for Queued { text, .. } in queue.unwrap_or_default() {
             self.queued_bytes.update(|bytes| bytes - cost(&text));
+            self.stats.count(Event::Relayed);
             client.send(&text);
         }
         Ok(())
@@ -157,6 +167,7 @@ impl Hub {
         .to_json();
 
         if let Some(receiver) = self.find(&dst) {
+            self.stats.count(Event::Relayed);
             receiver.send(&text);
         } else {
             self.queue(&client.id, &dst, text);
@@ -216,6 +227,7 @@ impl Hub {
 
     /// Tells the sender that `dst` never came.
     fn expire(&self, src: &str, dst: &str) {
+        self.stats.count(Event::Expired);
         if let Some(sender) = self.find(src) {
             let notice = Outgoing {
                 kind: "EXPIRE",
@@ -235,14 +247,28 @@ pub async fn sweep(hub: Rc<Hub>) {
     loop {
         sleep(silence_limit.min(message_time) / 9).await;
         for client in hub.clients.borrow().values() {
-            let is_silent = client.last_seen.get().elapsed() > silence_limit;
-            let is_stuck = [client.waiting_since.get(), client.behind_since()]
-                .into_iter()
-                .flatten()
-                .any(|since| since.elapsed() > message_time);
-            if is_silent || is_stuck {
-                client.hang_up();
+            let is_stuck =
+                |since: Option<Instant>| since.is_some_and(|since| since.elapsed() > message_time);
+            if client.last_seen.get().elapsed() > silence_limit {
+                client.drop_for(Event::DroppedSilent);
+            } else if is_stuck(client.waiting_since.get()) {
+                client.drop_for(Event::DroppedStalled);
+            } else if is_stuck(client.behind_since()) {
+                client.drop_for(Event::DroppedSlow);
             }
+        }
+    }
+}
+
+/// Prints what happened, as one line at most, so that a flood can't fill a
+/// disk or slow us down.
+pub async fn log(hub: Rc<Hub>, interval: Duration) {
+    loop {
+        sleep(interval).await;
+        let clients = hub.clients.borrow().len();
+        if let Some(line) = hub.stats.take_summary(clients) {
+            // `println!` would panic once nobody reads our output.
+            let _ = std::io::stdout().write_all(line.as_bytes());
         }
     }
 }

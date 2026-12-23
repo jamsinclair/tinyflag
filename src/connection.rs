@@ -3,7 +3,7 @@ use crate::{
     frame::{self, Decoder, Event, ProtocolError},
     handshake,
     hub::Hub,
-    message,
+    message, stats,
 };
 use std::{
     cell::{Cell, RefCell},
@@ -40,6 +40,8 @@ pub struct Client {
     /// queued, and how many of its bytes were queued before that time.
     behind: Cell<Option<(Instant, usize)>>,
     is_closing: Cell<bool>,
+    /// Why we ended the connection, if we did.
+    drop_reason: Cell<Option<stats::Event>>,
 }
 
 impl Client {
@@ -54,6 +56,7 @@ impl Client {
             unsent_share: Share::new(budget),
             behind: Cell::default(),
             is_closing: Cell::default(),
+            drop_reason: Cell::default(),
         })
     }
 
@@ -72,6 +75,17 @@ impl Client {
     /// client took to read what came before it.
     pub fn behind_since(&self) -> Option<Instant> {
         self.behind.get().map(|(since, _)| since)
+    }
+
+    pub fn drop_for(&self, reason: stats::Event) {
+        self.blame(reason);
+        self.hang_up();
+    }
+
+    /// Only the first reason counts, as the rest tend to follow from it.
+    fn blame(&self, reason: stats::Event) {
+        self.drop_reason
+            .set(self.drop_reason.get().or(Some(reason)));
     }
 
     pub fn hang_up(&self) {
@@ -98,10 +112,15 @@ impl Client {
 
     fn keep_unsent(&self, unsent: &mut Vec<u8>, bytes: &[u8]) {
         unsent.extend_from_slice(bytes);
-        if unsent.len() > MAX_UNSENT || !self.unsent_share.resize(unsent.capacity()) {
-            self.hang_up();
-            self.free_unsent(unsent);
-        }
+        let reason = if unsent.len() > MAX_UNSENT {
+            stats::Event::DroppedSlow
+        } else if !self.unsent_share.resize(unsent.capacity()) {
+            stats::Event::DroppedBudget
+        } else {
+            return;
+        };
+        self.drop_for(reason);
+        self.free_unsent(unsent);
     }
 
     /// Once all that was queued before the mark has gone, everything still
@@ -149,7 +168,11 @@ pub fn accept(hub: &Rc<Hub>, stream: TcpStream) {
 
 async fn handshake_and_join(hub: Rc<Hub>, stream: TcpStream) {
     let request = timeout(HANDSHAKE_LIMIT, handshake::upgrade(&stream, &hub.budget)).await;
-    let (Ok(Some(request)), Some(slot)) = (request, Hub::take_slot(&hub)) else {
+    let Ok(Some(request)) = request else {
+        return;
+    };
+    let Some(slot) = Hub::take_slot(&hub) else {
+        hub.stats.count(stats::Event::RefusedFull);
         return;
     };
 
@@ -169,13 +192,17 @@ async fn handshake_and_join(hub: Rc<Hub>, stream: TcpStream) {
         receive(&hub, &client, request.rest).await;
         hub.leave(&client);
         client.hang_up();
+        hub.stats.count(stats::Event::Left);
+        if let Some(reason) = client.drop_reason.get() {
+            hub.stats.count(reason);
+        }
     });
 }
 
 async fn receive(hub: &Rc<Hub>, client: &Rc<Client>, mut early: Vec<u8>) {
     let mut decoder = Decoder::default();
     let share = Share::new(&hub.budget);
-    if handle(hub, client, &mut decoder, &mut early).is_err() || !share.resize(decoder.held()) {
+    if handle(hub, client, &mut decoder, &share, &mut early).is_err() {
         return;
     }
     drop(early);
@@ -191,9 +218,7 @@ async fn receive(hub: &Rc<Hub>, client: &Rc<Client>, mut early: Vec<u8>) {
                 Err(_) => return,
             };
 
-            if handle(hub, client, &mut decoder, &mut buffer[..len]).is_err()
-                || !share.resize(decoder.held())
-            {
+            if handle(hub, client, &mut decoder, &share, &mut buffer[..len]).is_err() {
                 return;
             }
         }
@@ -209,11 +234,12 @@ fn handle(
     hub: &Rc<Hub>,
     client: &Rc<Client>,
     decoder: &mut Decoder,
+    share: &Share,
     bytes: &mut [u8],
 ) -> Result<(), ProtocolError> {
     let mut has_ended = false;
 
-    decoder.feed(bytes, |event| match event {
+    let result = decoder.feed(bytes, |event| match event {
         _ if has_ended => {}
         Event::Message(_) if client.is_closing.get() => {}
         Event::Message(body) => {
@@ -231,6 +257,7 @@ fn handle(
         }
         Event::TooBig if client.is_closing.get() => {}
         Event::TooBig => {
+            client.blame(stats::Event::DroppedTooBig);
             hub.leave(client);
             client.close(TOO_BIG);
             // Hanging up now could lose the code, so let the client answer.
@@ -240,10 +267,18 @@ fn handle(
                 client.hang_up();
             });
         }
-    })?;
+    });
+    // What follows a close doesn't matter.
+    if result.is_err() && !has_ended {
+        client.blame(stats::Event::DroppedProtocol);
+    }
+    result?;
     client.waiting_since.set(decoder.waiting_since());
 
     if has_ended {
+        Err(ProtocolError)
+    } else if !share.resize(decoder.held()) {
+        client.blame(stats::Event::DroppedBudget);
         Err(ProtocolError)
     } else {
         Ok(())

@@ -26,8 +26,36 @@ Then point TinyPeer's `server` option at `http://localhost:8469`.
 | `KEY`             | `peerjs` | Clients must send the same key                   |
 | `MAX_CONNECTIONS` | `10000`  | Set `nofile` at least 1,200 higher, and allow 3 MB of memory per 1,000 |
 | `MESSAGE_TIMEOUT` | `10`     | Seconds that one message may take to arrive, and that sent data may wait to be read |
+| `LOG_INTERVAL`    | `60`     | Seconds between log lines. `0` turns them off    |
 
 `GET /` answers 200, for health checks.
+
+## Logs
+
+When something happened, the server prints one line a minute with the counts since the last one:
+
+```
+clients=1204 joined=88 left=71 relayed=5120 dropped-silent=6
+```
+
+`clients` is how many are connected now, and `left` includes those dropped or replaced by a reconnect. The rest only appear when they aren't zero:
+
+| Name                | Meaning                                                       |
+| ------------------- | ------------------------------------------------------------- |
+| `expired`           | Messages whose peer never came, or that didn't fit the queue  |
+| `refused-full`      | `MAX_CONNECTIONS` was reached                                 |
+| `refused-taken`     | The ID is in use with another token                           |
+| `refused-key`       | Wrong `KEY`                                                   |
+| `dropped-silent`    | No message for 90 seconds                                     |
+| `dropped-stalled`   | A message took longer than `MESSAGE_TIMEOUT` to arrive        |
+| `dropped-slow`      | Didn't read what we sent                                      |
+| `dropped-budget`    | The 16 MB for incomplete messages and unsent data ran out     |
+| `dropped-too-big`   | Sent a message over 64 KB                                     |
+| `dropped-protocol`  | Sent invalid WebSocket frames                                 |
+| `handshake-aborted` | Over 1,000 sockets were in the handshake. Likely a flood      |
+| `accept-failed`     | Most likely out of file descriptors, so raise `nofile`        |
+
+Logs never contain IDs, tokens, keys, messages or IP addresses.
 
 ## HTTPS and proxies
 

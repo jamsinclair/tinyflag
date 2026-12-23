@@ -1,7 +1,8 @@
 use std::{
+    collections::HashMap,
     io::{BufRead, BufReader, Read, Write},
     net::{SocketAddr, TcpStream},
-    process::{Child, Command, Stdio},
+    process::{Child, ChildStdout, Command, Stdio},
     sync::mpsc,
     thread,
     time::Duration,
@@ -484,6 +485,7 @@ fn ignores_destinations_too_long_to_have_joined() {
 /// can't take the tests down with it.
 struct Process {
     child: Child,
+    output: Option<BufReader<ChildStdout>>,
     address: SocketAddr,
 }
 
@@ -492,16 +494,41 @@ impl Process {
         let mut child = Command::new(env!("CARGO_BIN_EXE_tinysignaller"))
             .env_clear()
             .env("PORT", "0")
+            .env("LOG_INTERVAL", "1")
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();
         let mut line = String::new();
-        BufReader::new(child.stdout.take().unwrap())
-            .read_line(&mut line)
-            .unwrap();
+        let mut output = BufReader::new(child.stdout.take().unwrap());
+        output.read_line(&mut line).unwrap();
         let port = line.trim().rsplit(':').next().unwrap().parse().unwrap();
         let address = SocketAddr::from(([127, 0, 0, 1], port));
-        Self { child, address }
+        Self {
+            child,
+            output: Some(output),
+            address,
+        }
+    }
+
+    /// Adds up the log lines until the server stops.
+    fn stop_and_count(mut self) -> HashMap<String, u64> {
+        // Lets the last events reach a log line.
+        thread::sleep(Duration::from_millis(1_500));
+        let id = self.child.id().to_string();
+        Command::new("kill").arg(id).status().unwrap();
+
+        let mut log = String::new();
+        let mut output = self.output.take().unwrap();
+        output.read_to_string(&mut log).unwrap();
+        let summaries = log.strip_suffix("Stopping\n").expect(&log);
+
+        let mut counts = HashMap::new();
+        for pair in summaries.split_whitespace() {
+            let (name, count) = pair.split_once('=').expect(&log);
+            *counts.entry(name.into()).or_default() += count.parse::<u64>().expect(&log);
+        }
+        counts.remove("clients");
+        counts
     }
 
     fn memory_mb(&self) -> u64 {
@@ -586,4 +613,60 @@ fn drops_clients_that_stop_reading() {
     };
     assert!(has_ended, "still connected after reading {bytes} bytes");
     assert!(bytes < 7_200 * 127);
+}
+
+#[test]
+fn logs_each_event_once() {
+    let server = Process::start();
+    let address = server.address;
+
+    let mut a = join(address, "a");
+    send(&mut a, r#"{"type":"CANDIDATE","dst":"a"}"#);
+    assert!(receive(&mut a).contains("CANDIDATE"));
+    assert!(receive(&mut connect_with(address, "peerjs", "a", "other")).contains("ID-TAKEN"));
+    assert!(receive(&mut connect_with(address, "wrong", "b", "b")).contains("Invalid key"));
+    // Replaces the first one.
+    let _a = join(address, "a");
+    assert!(is_dropped(&mut a));
+
+    let mut polite = join(address, "polite");
+    polite.close(None).unwrap();
+    assert!(is_dropped(&mut polite));
+
+    let mut too_big = join(address, "too-big");
+    send(&mut too_big, &"x".repeat(70_000));
+    assert!(is_dropped(&mut too_big));
+
+    // Clients must mask their frames.
+    let mut invalid = join(address, "invalid");
+    invalid.get_ref().write_all(&[0x81, 1, b'x']).unwrap();
+    assert!(is_dropped(&mut invalid));
+
+    // A health check is not worth a mention.
+    let mut check = TcpStream::connect(address).unwrap();
+    check.write_all(b"GET / HTTP/1.1\r\n\r\n").unwrap();
+    check.read_to_end(&mut Vec::new()).unwrap();
+
+    let expected = [
+        ("joined", 5),
+        ("left", 4),
+        ("relayed", 1),
+        ("refused-taken", 1),
+        ("refused-key", 1),
+        ("dropped-too-big", 1),
+        ("dropped-protocol", 1),
+    ];
+    let expected = expected.map(|(name, count)| (name.to_string(), count));
+    assert_eq!(server.stop_and_count(), HashMap::from(expected));
+}
+
+#[test]
+fn keeps_running_when_nobody_reads_the_log() {
+    let mut server = Process::start();
+    server.output = None;
+    let _a = join(server.address, "a");
+    thread::sleep(Duration::from_millis(1_500));
+    let _b = join(server.address, "b");
+    thread::sleep(Duration::from_millis(1_500));
+    join(server.address, "c");
 }

@@ -4,7 +4,9 @@ mod frame;
 mod handshake;
 mod hub;
 mod message;
+mod stats;
 
+use stats::Event;
 use std::{rc::Rc, time::Duration};
 use tokio::{
     net::TcpListener,
@@ -25,6 +27,8 @@ pub struct Config {
     /// Bytes that all clients together may hold in incomplete messages and
     /// unsent data. Clients that need more are dropped.
     pub max_buffered: usize,
+    /// How often to print what happened, if anything did. None is never.
+    pub log_interval: Option<Duration>,
 }
 
 impl Default for Config {
@@ -36,6 +40,7 @@ impl Default for Config {
             message_time: Duration::from_secs(10),
             queue_time: Duration::from_secs(5),
             max_buffered: 16 * 1024 * 1024,
+            log_interval: None,
         }
     }
 }
@@ -43,17 +48,24 @@ impl Default for Config {
 /// Runs until cancelled. Needs a current-thread runtime, as all connections
 /// share one read buffer.
 pub async fn serve(listener: TcpListener, config: Config) {
+    let log_interval = config.log_interval;
     let hub = Rc::new(hub::Hub::new(config));
 
     LocalSet::new()
         .run_until(async move {
             spawn_local(hub::sweep(hub.clone()));
+            if let Some(interval) = log_interval {
+                spawn_local(hub::log(hub.clone(), interval));
+            }
 
             loop {
                 match listener.accept().await {
                     Ok((stream, _)) => connection::accept(&hub, stream),
                     // Most likely out of file descriptors, so let some close.
-                    Err(_) => sleep(Duration::from_millis(100)).await,
+                    Err(_) => {
+                        hub.stats.count(Event::AcceptFailed);
+                        sleep(Duration::from_millis(100)).await;
+                    }
                 }
             }
         })
