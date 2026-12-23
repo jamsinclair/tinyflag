@@ -1,6 +1,6 @@
-# tinyflag
+# tinyflag 🏁
 
-A tiny signalling server for [TinyPeer](https://github.com/jamsinclair/tinypeer). Inspired by [PeerJS Server](https://github.com/peers/peerjs-server) but optimised for minimal memory usage and high concurrency.
+A tiny signalling server for [TinyPeer](https://github.com/jamsinclair/tinypeer) (A PeerJS compatible client). Inspired by [PeerJS Server](https://github.com/peers/peerjs-server) but optimised for minimal memory usage and high concurrency.
 
 It is optimised and built only for TinyPeer. PeerJS clients are not supported.
 
