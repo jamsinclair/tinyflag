@@ -1,6 +1,6 @@
 # tinysignaller
 
-A tiny signalling server for [TinyPeer](https://github.com/jamsinclair/tinypeer). Work in progress, including the name.
+A tiny signalling server for [TinyPeer](https://github.com/jamsinclair/tinypeer). Inspired by PeerJS Server but optimised for minimal memory usage and high concurrency.
 
 It is optimised and built only for TinyPeer. PeerJS clients are not supported.
 

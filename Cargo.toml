@@ -3,6 +3,7 @@ name = "tinysignaller"
 version = "0.1.0"
 edition = "2024"
 description = "A tiny signalling server for TinyPeer"
+license = "MIT"
 publish = false
 
 [dependencies]
