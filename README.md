@@ -11,6 +11,18 @@ Also see:
 - [tinypeer 🍐](https://github.com/jamsinclair/tinypeer) - A tiny, modern WebRTC library for peer-to-peer data, audio and video in the browser. Compatible with PeerJS servers.
 - [tinyroom 🏠](https://github.com/jamsinclair/tinyroom) - A tiny multiplayer room library built on TinyPeer. Perfect for real-time games and collaborative apps.
 
+## Try it
+
+A public instance runs at `https://tinyflag.fly.dev`. Point TinyPeer at it:
+
+```js
+import {createPeer} from 'tinypeer'
+
+const peer = await createPeer({server: 'https://tinyflag.fly.dev'})
+```
+
+It's a small shared server for demos and development, with no uptime guarantee. For production, [run your own](#run).
+
 ## Run
 
 ```sh
@@ -29,14 +41,14 @@ Each connection uses a file descriptor, and Docker's default limit can be too lo
 
 Or run it from source, with `cargo run --release` or by building the image yourself with `docker build -t tinyflag .`
 
-It allows 10,000 connections by default, for which 128 MB of memory is plenty.
+It allows 10,000 connections by default, for which 256 MB of memory is plenty. You will usually run out of file descriptors before memory, so [check that limit first](#file-descriptors).
 
 | Variable          | Default  |                                                  |
 | ----------------- | -------- | ------------------------------------------------ |
 | `HOST`            | `0.0.0.0` | IP address to listen on. `127.0.0.1` allows only this machine, and `::` adds IPv6 |
 | `PORT`            | `8469`   |                                                  |
 | `KEY`             | `peerjs` | Clients must send the same key                   |
-| `MAX_CONNECTIONS` | `10000`  | Set `nofile` at least 1,200 higher, and allow 3 MB of memory per 1,000 |
+| `MAX_CONNECTIONS` | `10000`  | Set `nofile` at least 1,200 higher, and allow 5 MB of memory per 1,000 |
 | `MESSAGE_TIMEOUT` | `10`     | Seconds that one message may take to arrive, and that sent data may wait to be read |
 | `LOG_INTERVAL`    | `60`     | Seconds between log lines. `0` turns them off    |
 
@@ -54,9 +66,11 @@ The server never looks at IP addresses.If you need limits per IP, or want to all
 
 ## Scaling
 
-The server is single-threaded and handles all connections within one process. It does not share state with other instances, so each server runs independently. With only 1GB of memory this process can theoretically handle 250,000+ connections, though practical limits will depend on available CPU and network resources.
+The server is single-threaded and handles all connections within one process. It does not share state with other instances, so each server runs independently. With only 1GB of memory this process can theoretically handle over 150,000 connections, though practical limits will depend on file descriptors, CPU and network resources.
 
-This can be scaled simply by running multiple server instances. Put the server's name at the start of the host's ID. The joiner reads it to know which server to use. Each process is a server of its own, even on the same machine, with its own port or subdomain.
+Many clients only need the server briefly, so it can support far more users than its connection limit suggests. By default, TinyPeer clients that only connect to others leave the server about 5 seconds after they're connected, and return if they need it again. Their peer-to-peer connections stay open. Hosts stay on the server so that others can find them, so plan `MAX_CONNECTIONS` mostly around how many hosts are online at once, with room for bursts of joiners.
+
+To go further, scale simply by running multiple server instances. Put the server's name at the start of the host's ID. The joiner reads it to know which server to use. Each process is a server of its own, even on the same machine, with its own port or subdomain.
 
 You would only need some small changes to your frontend code to support multiple servers.
 
@@ -108,17 +122,32 @@ Anyone who knows an ID can:
 
 So use random IDs, and share them only with those who should connect. The tinypeer client does this by default.
 
+## File descriptors
+
+The limit on open files (`nofile`) tends to matter more than memory, as every connection needs one. In a load test on a tiny 256 MB Fly.io machine, new clients could no longer connect at about 10,230, as Fly.io allows 10,240 open files. With a higher limit more clients should be able to connect.
+
+Past the limit, new clients time out instead of getting `server-full`, and health checks fail. So keep `MAX_CONNECTIONS` at least 1,200 below it, such as 9,000 on Fly.io. The server raises its own limit as far as the host allows, and prints a warning on startup if that isn't enough.
+
 ## Memory
 
-Measured in Docker with 10,000 connections, before and after each sent and received a 10 KB message:
+When choosing a server, allow for:
 
-|                | Startup | Idle  | After messages |
-| -------------- | ------- | ----- | -------------- |
-| Process memory | 0.5 MB  | 14 MB | 14 MB          |
+- **Each client:** about 5 KB. Roughly 1.5 KB of that is tinyflag itself, and the rest is mostly the kernel's memory for the socket.
+- **Messages:** 32 MB. Incomplete messages and unsent data can take up to 16 MB, and so can queued messages.
+- **The system:** whatever the operating system and other processes use, often 50 MB or more.
 
-The kernel uses about 16 MB more for the sockets, so each client takes about 3 KB in all. A 32 MB container held them while idle but ran out of memory during the messages; 40 MB was enough.
+So 10,000 clients need about 130 MB in all, and a server with 256 MB has room for about 20,000, if its [file descriptor limit](#file-descriptors) allows it.
 
-Incomplete messages and unsent data can add up to 16 MB, and so can queued messages. The default limit of 10,000 clients leaves room for both in 64 MB. With 3,000 more clients each stalling partway through a 64 KB message, process memory reached 28 MB and a 64 MB container kept running.
+These come from a load test on a small virtual machine (256 MB, on Fly.io), with mostly idle clients relaying about 50 messages a second between them. Memory used is for the whole machine, not only tinyflag:
+
+| Clients | Memory used | Added per client |
+| ------- | ----------- | ---------------- |
+| 1       | 54 MB       |                  |
+| 2,000   | 65 MB       | 5.3 KB           |
+| 5,000   | 79 MB       | 4.9 KB           |
+| 9,900   | 101 MB      | 4.7 KB           |
+
+tinyflag's own share is an estimate, but matches the 14 MB measured for its process in Docker with 10,000 clients. Container limits may count less than a whole machine uses: in Docker, each client took about 3 KB in all.
 
 ## Limits
 
